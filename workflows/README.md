@@ -8,7 +8,7 @@ Naming:
 <seq>-<name>.v<major>.json
 ```
 
-- `01-lead-intake.v1.json` — the main inbound path: webhook → validate → classify → CRM upsert → notify → audit
+- `01-lead-intake.v1.json` — the main inbound path: webhook → validate (contract JSON or Tally envelope) → classify → CRM upsert → notify → audit
 - `02-error-handler.v1.json` — workflow-level error handler: alert plus a failed-row audit for crashes and exhausted retries
 
 Rules:

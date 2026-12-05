@@ -1,10 +1,12 @@
 .env
 *.log
 
-# local working notes — never published
+# local working notes
 docs/
 
-# n8n local state / exported credentials must never be committed
+video-kit/
+
+# n8n local state
 .n8n/
 n8n_data/
 data/
@@ -15,5 +17,5 @@ node_modules/
 .DS_Store
 Thumbs.db
 
-# local-only test overrides (never commit)
+# local-only test overrides
 local/

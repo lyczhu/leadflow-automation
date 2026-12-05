@@ -17,7 +17,7 @@ Sales teams lose leads in the gap between "form submitted" and "someone followed
 
 ```mermaid
 flowchart LR
-  A["Form / Tally / Webflow"] --> B["n8n Webhook"]
+  A["Tally form / contract JSON"] --> B["n8n Webhook"]
   B --> C{"Validate payload"}
   C -- invalid --> D["Slack #ops-alerts"]
   C -- valid --> E["Normalize + dedupe keys<br/>email · sha256(email + form_id)"]
@@ -34,7 +34,7 @@ flowchart LR
 | # | Node | Responsibility |
 | --- | --- | --- |
 | 1 | `Webhook` | Receives form POST, verifies shared secret |
-| 2 | `Validate & Normalize` | Schema check: required fields, email format, phone normalization |
+| 2 | `Validate & Normalize` | Accepts either the contract JSON or a Tally form envelope, then schema check: required fields, email format, phone normalization |
 | 3 | `Dedupe keys` | Contact key = normalized email; deal key = sha256(email + form_id). Both applied through upsert, never search-then-create |
 | 4 | `Classify` | OpenAI call with JSON Schema: `intent`, `icp_fit`, `urgency`, `summary` |
 | 5 | `Upsert Contact` | HubSpot contact create-or-update, keyed by email |
@@ -56,7 +56,7 @@ flowchart LR
 
 - **n8n** (self-hosted, Docker) — orchestration
 - **PostgreSQL** — n8n persistence
-- **OpenAI API** — classification with JSON Schema output
+- **LLM (OpenAI-compatible)** — classification with a strict JSON Schema, or JSON mode for providers without it; endpoint and mode are env-driven
 - **HubSpot** — CRM
 - **Google Sheets** — audit log
 - **Slack** — alerts and notifications

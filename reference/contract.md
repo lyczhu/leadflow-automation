@@ -5,7 +5,7 @@ Field-level contract for the leadflow pipeline. Implementers, operators and acce
 ## 0. Scope and non-negotiables
 
 - Two versioned workflows: `01-lead-intake` (inbound path) and `02-error-handler` (workflow-level error handler bound through `settings.errorWorkflow`).
-- n8n runs from a pinned image (`N8N_VERSION` in `.env`, never `latest`); `postgres:16-alpine` holds n8n state only.
+- n8n runs from a pinned image (`N8N_VERSION` in `.env`, never `latest`); `postgres:17-alpine` holds n8n state only.
 - The repository contains no credential values. Workflow JSON carries credential names only; ids are injected at deploy time by `scripts/deploy-workflows.ps1`.
 - Every execution produces exactly one terminal HTTP response (201 / 422 / 502) and exactly one audit row.
 - Validation failures never reach the classifier or the CRM.
@@ -31,6 +31,30 @@ Field-level contract for the leadflow pipeline. Implementers, operators and acce
 
 Unknown fields are ignored for normalisation but still count towards `payload_hash`.
 
+### Accepted ingress shapes
+
+The webhook takes two body shapes and detects the source from the body itself — there is no per-source endpoint and no per-source configuration.
+
+| Shape | Detection | Field source |
+| --- | --- | --- |
+| Contract JSON (table above) | body has no `data.fields[]` | fields read directly from the body |
+| Tally webhook envelope | body has `data.fields[]` | see mapping below |
+
+Tally mapping (`label` match is case-insensitive, first match wins):
+
+| Contract field | Taken from |
+| --- | --- |
+| `form_id` | `data.formId`, falling back to `data.formName` |
+| `name` | label `name` · `full name` · `your name` · `contact name` |
+| `email` | label `email` · `e-mail` · `email address` · `work email` |
+| `company` | label `company` · `company name` · `organisation` · `organization` |
+| `phone` | label `phone` · `phone number` · `telephone` |
+| `message` | label `message` · `what do you need` · `project` · `requirement` · `notes` |
+
+- A missing label produces the same stable code as a missing contract field (`missing_field:<field>`), so rejection behaviour is identical for both shapes.
+- `form_id` comes from the form, so repeat submissions of one Tally form share an idempotency key; two different forms yield two keys (and two deals).
+- Tally metadata (`eventId`, `responseId`, `createdAt`, hidden and calculated fields) is ignored for normalisation but still counted in `payload_hash`, which always covers the body **as received**. Two deliveries of the same lead therefore hash differently — deduplication rests on `idempotency_key`, while `payload_hash` only fingerprints a single delivery for traceability.
+
 ### Responses
 
 | Path | HTTP | Body |
@@ -40,7 +64,11 @@ Unknown fields are ignored for normalisation but still count towards `payload_ha
 | LLM retries exhausted | 502 | `{"status":"failed","run_id":"…","reason":"llm_retries_exhausted"}` |
 | CRM write failed after retries | 502 | `{"status":"failed","run_id":"…","reason":"crm_write_failed"}` |
 
+The 201 goes out as soon as the CRM writes finish; the Slack notification and the audit row are written after the response (their failures never change the status code).
+
 Rejection codes are stable: `missing_field:<field>`, `invalid_email`, `bad_secret`.
+
+The failure paths answer only after the retry budget is spent: up to four classifier attempts with 2 s / 8 s / 30 s backoff, so a 502 can take roughly 40 s. A form platform with a shorter timeout will re-deliver; that is safe because the contact/deal writes are idempotent, and each delivery is its own execution with its own audit row.
 
 ## 2. Normalisation (order matters)
 
@@ -61,10 +89,10 @@ Only the trailing match is removed; no mid-string replacement.
 
 - `idempotency_key = sha256(normalised_email + "|" + form_id)` — hex. The delimiter prevents concatenation ambiguity.
 - One key → **1 Contact and ≤1 Deal**. One email → 1 Contact; different `form_id` values share the Contact and each get their own Deal.
-- `payload_hash = sha256(canonical_json(body))` — hex. `canonical_json` = recursively sorted object keys, UTF-8, compact (no whitespace), original types and values (the body **before** normalisation). Headers, URL and query string are excluded.
+- `payload_hash = sha256(canonical_json(body))` — hex. `canonical_json` = recursively sorted object keys, UTF-8, compact (no whitespace), original types and values (the body **before** normalisation). Headers, URL and query string are excluded. For a Tally submission the hashed body is the envelope as received, not the mapped fields.
 - `run_id` = UUID v4 (`crypto.randomUUID()`).
-- `received_at` = UTC ISO-8601 with `Z`. Timestamps are stored in UTC regardless of `GENERIC_TIMEZONE`.
-- `latency_ms` = terminal-node timestamp − `received_at`, integer milliseconds.
+- `received_at` = ISO-8601 in the instance's local time with an explicit offset. The offset follows the container's `TZ`, so an audit row and the Slack message it describes read as the same wall clock.
+- `latency_ms` = timestamp at which the terminal audit row is composed − `received_at`, integer milliseconds. On the success path that is `Build Success Audit`, the same moment the 201 goes out, so it covers validation, classification and the CRM writes but not the Slack/Sheets calls that follow the response.
 
 ## 4. CRM writes (HubSpot)
 
@@ -93,9 +121,12 @@ curl -X POST https://api.hubapi.com/crm/v3/properties/deals \
 
 ## 5. LLM classification
 
-- `POST https://api.openai.com/v1/chat/completions`, 30 s timeout, `temperature: 0`.
-- `response_format = {"type":"json_schema","json_schema":{"name":"lead_classification","strict":true,"schema":…}}`. With `strict: true`, every key must appear in `required` and `additionalProperties` must be `false`.
-- Schema:
+- `POST {LEADFLOW_LLM_BASE_URL}/chat/completions` (default `https://api.openai.com/v1`, trailing slashes stripped), 30 s timeout, `temperature: 0`. Any OpenAI-compatible endpoint that accepts `Authorization: Bearer <key>` works, so switching provider is a credential plus the env vars below — no node edits.
+- `response_format` follows `LEADFLOW_LLM_SCHEMA_MODE`:
+  - `json_schema` (default) — `{"type":"json_schema","json_schema":{"name":"lead_classification","strict":true,"schema":…}}`. Requires the provider to accept strict schemas; one that rejects the parameter answers 4xx, which counts as an API error (§7) and not as a schema violation.
+  - `json_object` — `{"type":"json_object"}` plus the same contract spelled out in the system prompt. The parser then tolerates a markdown fence and a numeric string for `icp_fit` before validating; every other rule below still applies.
+- In `json_schema` mode every key must appear in `required` and `additionalProperties` must be `false`.
+- Schema (shared by both modes):
 
 ```json
 {
@@ -121,6 +152,7 @@ curl -X POST https://api.hubapi.com/crm/v3/properties/deals \
 | --- | --- | --- | --- | --- | --- | --- |
 
 - `outcome` stores terminal values only: `success`, `failed`, `rejected`. Exactly one row per execution; `retrying` is never written (intermediate states are visible in n8n execution history instead).
+- `model_output` is empty on `rejected` and `failed` rows (no classification exists) and `fallback` is `false` there. A `failed` row may carry an empty `latency_ms` when the error workflow fired for an unhandled node error, because no measurement reached the terminal composition.
 - `model_output` is the JSON string of the four classification fields, with emails/phones masked.
 - `fallback` is a boolean.
 - `latency_ms` is an integer.
@@ -142,6 +174,8 @@ curl -X POST https://api.hubapi.com/crm/v3/properties/deals \
 | `WEBHOOK_SHARED_SECRET` | webhook header validation | empty = check skipped |
 | `LEADFLOW_ICP_FIT_THRESHOLD` | deal creation threshold | `0.6` |
 | `LEADFLOW_OPENAI_MODEL` | model that supports `response_format: json_schema` | required |
+| `LEADFLOW_LLM_BASE_URL` | OpenAI-compatible endpoint, e.g. `https://api.openai.com/v1` | `https://api.openai.com/v1` |
+| `LEADFLOW_LLM_SCHEMA_MODE` | `json_schema` (strict) or `json_object` (JSON mode for providers without strict schema) | `json_schema` |
 | `LEADFLOW_AUDIT_SHEET_ID` | audit spreadsheet id | required |
 | `LEADFLOW_SLACK_ALERT_CHANNEL` | alert channel | `#ops-alerts` |
 | `LEADFLOW_SLACK_NOTIFY_CHANNEL` | success notification channel | `#leads` |
@@ -151,7 +185,7 @@ curl -X POST https://api.hubapi.com/crm/v3/properties/deals \
 
 | Name | Type | Notes |
 | --- | --- | --- |
-| `leadflow-openai` | `openAiApi` | used via predefined credential type on HTTP Request |
+| `leadflow-openai` | `openAiApi` | used via predefined credential type on HTTP Request; holds the API key of whichever OpenAI-compatible provider `LEADFLOW_LLM_BASE_URL` points at |
 | `leadflow-hubspot` | `httpHeaderAuth` | header `Authorization: Bearer pat-…` |
 | `leadflow-slack` | `slackApi` | bot token, scope `chat:write` |
 | `leadflow-google-sheets` | `googleApi` | Service Account JSON; spreadsheet shared with the SA email (editor) |

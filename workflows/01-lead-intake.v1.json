@@ -19,7 +19,7 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const crypto = require('crypto');\nconst canonical = (v) => {\n  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';\n  if (v && typeof v === 'object') {\n    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';\n  }\n  return JSON.stringify(v === undefined ? null : v);\n};\nconst sha256 = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');\nconst maskEmail = (s) => String(s || '').replace(/^([^@])[^@]*@/, '$1***@');\nconst maskPhone = (s) => String(s || '').replace(/^(\\+\\d)\\d+(\\d{2})$/, '$1***$2');\nconst maskText = (s) => String(s ?? '')\n  .replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\\.[A-Za-z]{2,})/g, '$1***@$2')\n  .replace(/(\\+\\d)[\\d\\s\\-().]*?(\\d{2})\\b/g, '$1***$2');\n\nconst input = $input.first().json;\nconst body = input.body && typeof input.body === 'object' ? input.body : {};\nconst headers = input.headers || {};\n\nconst reasons = [];\nconst warnings = [];\nconst secretEnv = $env.WEBHOOK_SHARED_SECRET || '';\nconst secret = headers['x-webhook-secret'] || '';\nif (secretEnv && secret !== secretEnv) reasons.push('bad_secret');\n\nconst form_id = String(body.form_id ?? '').trim();\nconst name = String(body.name ?? '').trim();\nconst companyRaw = String(body.company ?? '').trim();\nconst emailRaw = String(body.email ?? '').trim();\nconst message = String(body.message ?? '');\nconst phoneRaw = String(body.phone ?? '').trim();\n\nif (!form_id) reasons.push('missing_field:form_id');\nif (!name) reasons.push('missing_field:name');\nif (!companyRaw) reasons.push('missing_field:company');\n\nlet email = '';\nif (!emailRaw) reasons.push('missing_field:email');\nelse if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(emailRaw)) reasons.push('invalid_email');\nelse email = emailRaw.toLowerCase();\n\nconst SUFFIX = /(?:[\\s,.]+)(?:inc|llc|ltd|co|corp|corporation|company|plc|gmbh|ag|bv|s\\.a\\.?|a\\.s\\.|srl|s\\.r\\.l\\.|oy|ab|as|nv|sa)\\.?\\s*$/i;\nconst company = companyRaw.replace(SUFFIX, '').trim();\n\nlet phone = null;\nif (phoneRaw) {\n  let digits = phoneRaw.replace(/\\D/g, '');\n  if (!phoneRaw.startsWith('+') && digits.length === 10) digits = '1' + digits;\n  if (digits.length >= 8 && digits.length <= 15) phone = '+' + digits;\n  else warnings.push('phone_not_e164');\n}\n\nconst idempotency_key = sha256(email + '|' + form_id);\nconst payload_hash = sha256(canonical(body));\nconst run_id = crypto.randomUUID();\nconst nameParts = name.split(/\\s+/).filter(Boolean);\n\nreturn [{\n  json: {\n    valid: reasons.length === 0,\n    reject_reason: reasons[0] || null,\n    run_id,\n    received_at: new Date().toISOString(),\n    start_ts: Date.now(),\n    payload_hash,\n    idempotency_key,\n    form_id,\n    name,\n    first_name: nameParts[0] || '',\n    last_name: nameParts.slice(1).join(' '),\n    email,\n    email_masked: maskEmail(email),\n    phone,\n    phone_masked: phone ? maskPhone(phone) : '',\n    company,\n    message,\n    message_masked: maskText(message),\n    payload_masked: {\n      form_id,\n      name,\n      company,\n      message: maskText(message),\n      email: maskEmail(email),\n      phone: phone ? maskPhone(phone) : ''\n    },\n    warnings\n  }\n}];"
+        "jsCode": "const crypto = require('crypto');\nconst canonical = (v) => {\n  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';\n  if (v && typeof v === 'object') {\n    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';\n  }\n  return JSON.stringify(v === undefined ? null : v);\n};\nconst sha256 = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');\nconst maskEmail = (s) => String(s || '').replace(/^([^@])[^@]*@/, '$1***@');\nconst maskPhone = (s) => String(s || '').replace(/^(\\+\\d)\\d+(\\d{2})$/, '$1***$2');\nconst maskText = (s) => String(s ?? '')\n  .replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\\.[A-Za-z]{2,})/g, '$1***@$2')\n  .replace(/(\\+\\d)[\\d\\s\\-().]*?(\\d{2})\\b/g, '$1***$2');\n\nconst input = $input.first().json;\nconst raw = input.body && typeof input.body === 'object' ? input.body : {};\nconst headers = input.headers || {};\n\n// Form sources post their own envelope: Tally sends { data: { formId, fields: [{ label, value }] } }.\n// Anything without that envelope is treated as the contract JSON of reference/contract.md §1.\nconst tally = raw.data && Array.isArray(raw.data.fields) ? raw.data : null;\nconst fieldValue = (aliases) => {\n  if (!tally) return '';\n  const hit = tally.fields.find((f) => aliases.includes(String((f && f.label) || '').trim().toLowerCase()));\n  if (!hit || hit.value === null || hit.value === undefined) return '';\n  return Array.isArray(hit.value) ? hit.value.join(', ') : String(hit.value);\n};\nconst body = tally\n  ? {\n      form_id: String(tally.formId || tally.formName || '').trim(),\n      name: fieldValue(['name', 'full name', 'your name', 'contact name']),\n      email: fieldValue(['email', 'e-mail', 'email address', 'work email']),\n      company: fieldValue(['company', 'company name', 'organisation', 'organization']),\n      phone: fieldValue(['phone', 'phone number', 'telephone']),\n      message: fieldValue(['message', 'what do you need', 'project', 'requirement', 'notes'])\n    }\n  : raw;\n\nconst reasons = [];\nconst warnings = [];\nconst secretEnv = $env.WEBHOOK_SHARED_SECRET || '';\nconst secret = headers['x-webhook-secret'] || '';\nif (secretEnv && secret !== secretEnv) reasons.push('bad_secret');\n\nconst form_id = String(body.form_id ?? '').trim();\nconst name = String(body.name ?? '').trim();\nconst companyRaw = String(body.company ?? '').trim();\nconst emailRaw = String(body.email ?? '').trim();\nconst message = String(body.message ?? '');\nconst phoneRaw = String(body.phone ?? '').trim();\n\nif (!form_id) reasons.push('missing_field:form_id');\nif (!name) reasons.push('missing_field:name');\nif (!companyRaw) reasons.push('missing_field:company');\n\nlet email = '';\nif (!emailRaw) reasons.push('missing_field:email');\nelse if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(emailRaw)) reasons.push('invalid_email');\nelse email = emailRaw.toLowerCase();\n\nconst SUFFIX = /(?:[\\s,.]+)(?:inc|llc|ltd|co|corp|corporation|company|plc|gmbh|ag|bv|s\\.a\\.?|a\\.s\\.|srl|s\\.r\\.l\\.|oy|ab|as|nv|sa)\\.?\\s*$/i;\nconst company = companyRaw.replace(SUFFIX, '').trim();\n\nlet phone = null;\nif (phoneRaw) {\n  let digits = phoneRaw.replace(/\\D/g, '');\n  if (!phoneRaw.startsWith('+') && digits.length === 10) digits = '1' + digits;\n  if (digits.length >= 8 && digits.length <= 15) phone = '+' + digits;\n  else warnings.push('phone_not_e164');\n}\n\nconst idempotency_key = sha256(email + '|' + form_id);\nconst payload_hash = sha256(canonical(raw));\nconst run_id = crypto.randomUUID();\nconst nameParts = name.split(/\\s+/).filter(Boolean);\n\nreturn [{\n  json: {\n    valid: reasons.length === 0,\n    reject_reason: reasons[0] || null,\n    run_id,\n    received_at: $now.toISO(),\n    start_ts: Date.now(),\n    payload_hash,\n    idempotency_key,\n    form_id,\n    name,\n    first_name: nameParts[0] || '',\n    last_name: nameParts.slice(1).join(' '),\n    email,\n    email_masked: maskEmail(email),\n    phone,\n    phone_masked: phone ? maskPhone(phone) : '',\n    company,\n    message,\n    message_masked: maskText(message),\n    payload_masked: {\n      form_id,\n      name,\n      company,\n      message: maskText(message),\n      email: maskEmail(email),\n      phone: phone ? maskPhone(phone) : ''\n    },\n    warnings\n  }\n}];"
       },
       "id": "11111111-1111-4111-8111-111111111102",
       "name": "Validate & Normalize",
@@ -157,7 +157,7 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const v = $('Validate & Normalize').first().json;\nconst llm_body = {\n  model: $env.LEADFLOW_OPENAI_MODEL,\n  temperature: 0,\n  messages: [\n    { role: 'system', content: 'You classify inbound B2B leads. Reply with the JSON object only.' },\n    { role: 'user', content: 'Company: ' + v.company + '\\nContact: ' + v.name + '\\nMessage: ' + (v.message || '(none)') }\n  ],\n  response_format: {\n    type: 'json_schema',\n    json_schema: {\n      name: 'lead_classification',\n      strict: true,\n      schema: {\n        type: 'object',\n        properties: {\n          intent: { type: 'string', enum: ['demo_request', 'quote_request', 'partnership', 'support', 'spam', 'other'] },\n          icp_fit: { type: 'number', minimum: 0, maximum: 1 },\n          urgency: { type: 'string', enum: ['low', 'medium', 'high'] },\n          summary: { type: 'string' }\n        },\n        required: ['intent', 'icp_fit', 'urgency', 'summary'],\n        additionalProperties: false\n      }\n    }\n  }\n};\nreturn [1, 2, 3, 4].map((attempt) => ({ json: { attempt, llm_body } }));"
+        "jsCode": "const v = $('Validate & Normalize').first().json;\nconst schema = {\n  type: 'object',\n  properties: {\n    intent: { type: 'string', enum: ['demo_request', 'quote_request', 'partnership', 'support', 'spam', 'other'] },\n    icp_fit: { type: 'number', minimum: 0, maximum: 1 },\n    urgency: { type: 'string', enum: ['low', 'medium', 'high'] },\n    summary: { type: 'string' }\n  },\n  required: ['intent', 'icp_fit', 'urgency', 'summary'],\n  additionalProperties: false\n};\n// json_schema lets the provider enforce the schema; json_object carries the same\n// contract in the prompt for providers that reject strict schemas.\nconst jsonMode = String($env.LEADFLOW_LLM_SCHEMA_MODE || 'json_schema').toLowerCase() === 'json_object';\nconst system = jsonMode\n  ? 'You classify inbound B2B leads. Reply with a JSON object only, no markdown, using exactly these keys: intent (one of demo_request, quote_request, partnership, support, spam, other), icp_fit (number between 0 and 1), urgency (one of low, medium, high), summary (string).'\n  : 'You classify inbound B2B leads. Reply with the JSON object only.';\nlet base = String($env.LEADFLOW_LLM_BASE_URL || 'https://api.openai.com/v1').trim();\nwhile (base.endsWith('/')) base = base.slice(0, -1);\nconst llm_url = base + '/chat/completions';\nconst llm_body = {\n  model: $env.LEADFLOW_OPENAI_MODEL,\n  temperature: 0,\n  messages: [\n    { role: 'system', content: system },\n    { role: 'user', content: 'Company: ' + v.company + '\\nContact: ' + v.name + '\\nMessage: ' + (v.message || '(none)') }\n  ],\n  response_format: jsonMode ? { type: 'json_object' } : { type: 'json_schema', json_schema: { name: 'lead_classification', strict: true, schema } }\n};\nreturn [1, 2, 3, 4].map((attempt) => ({ json: { attempt, llm_url, llm_body } }));"
       },
       "id": "11111111-1111-4111-8111-111111111107",
       "name": "Prepare Attempts",
@@ -181,7 +181,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "https://api.openai.com/v1/chat/completions",
+        "url": "={{ $json.llm_url }}",
         "authentication": "predefinedCredentialType",
         "nodeCredentialType": "openAiApi",
         "sendBody": true,
@@ -207,7 +207,7 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const resp = $input.first().json;\nconst v = $('Validate & Normalize').first().json;\nconst intents = ['demo_request', 'quote_request', 'partnership', 'support', 'spam', 'other'];\nconst urgencies = ['low', 'medium', 'high'];\n\nlet parsed = null;\ntry {\n  parsed = JSON.parse(resp && resp.choices && resp.choices[0] && resp.choices[0].message ? resp.choices[0].message.content : null);\n} catch (e) {\n  parsed = null;\n}\n\nconst ok = !!parsed\n  && typeof parsed.intent === 'string' && intents.includes(parsed.intent)\n  && typeof parsed.icp_fit === 'number' && parsed.icp_fit >= 0 && parsed.icp_fit <= 1\n  && typeof parsed.urgency === 'string' && urgencies.includes(parsed.urgency)\n  && typeof parsed.summary === 'string';\n\nlet fallback = false;\nif (!ok) {\n  fallback = true;\n  parsed = {\n    intent: 'other',\n    icp_fit: 0,\n    urgency: 'medium',\n    summary: String(v.message || v.company || '').slice(0, 140)\n  };\n}\n\nconst threshold = Number($env.LEADFLOW_ICP_FIT_THRESHOLD || 0.6);\nreturn [{\n  json: {\n    intent: parsed.intent,\n    icp_fit: parsed.icp_fit,\n    urgency: parsed.urgency,\n    summary: parsed.summary,\n    fallback,\n    create_deal: parsed.icp_fit >= threshold\n  }\n}];"
+        "jsCode": "const resp = $input.first().json;\nconst v = $('Validate & Normalize').first().json;\nconst intents = ['demo_request', 'quote_request', 'partnership', 'support', 'spam', 'other'];\nconst urgencies = ['low', 'medium', 'high'];\n\nlet content = resp && resp.choices && resp.choices[0] && resp.choices[0].message ? resp.choices[0].message.content : null;\n// json_object providers wrap the JSON in a fence or send numbers as strings;\n// json_schema (strict) does not, so it keeps the strict violation rules.\nconst tolerant = String($env.LEADFLOW_LLM_SCHEMA_MODE || 'json_schema').toLowerCase() === 'json_object';\nif (tolerant && typeof content === 'string') {\n  content = content.trim();\n  if (content.startsWith('```')) {\n    content = content.replace(/^```[a-zA-Z0-9]*/, '');\n    const fenceEnd = content.lastIndexOf('```');\n    if (fenceEnd !== -1) content = content.slice(0, fenceEnd);\n    content = content.trim();\n  }\n}\nlet parsed = null;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  parsed = null;\n}\nif (tolerant && parsed && typeof parsed.icp_fit === 'string' && parsed.icp_fit.trim() !== '') {\n  parsed.icp_fit = Number(parsed.icp_fit);\n}\n\nconst ok = !!parsed\n  && typeof parsed.intent === 'string' && intents.includes(parsed.intent)\n  && typeof parsed.icp_fit === 'number' && parsed.icp_fit >= 0 && parsed.icp_fit <= 1\n  && typeof parsed.urgency === 'string' && urgencies.includes(parsed.urgency)\n  && typeof parsed.summary === 'string';\n\nlet fallback = false;\nif (!ok) {\n  fallback = true;\n  parsed = {\n    intent: 'other',\n    icp_fit: 0,\n    urgency: 'medium',\n    summary: String(v.message || v.company || '').slice(0, 140)\n  };\n}\n\nconst threshold = Number($env.LEADFLOW_ICP_FIT_THRESHOLD || 0.6);\nreturn [{\n  json: {\n    intent: parsed.intent,\n    icp_fit: parsed.icp_fit,\n    urgency: parsed.urgency,\n    summary: parsed.summary,\n    fallback,\n    create_deal: parsed.icp_fit >= threshold\n  }\n}];"
       },
       "id": "11111111-1111-4111-8111-111111111110",
       "name": "Parse & Validate LLM",
@@ -219,7 +219,7 @@
       "parameters": {
         "mode": "runOnceForAllItems",
         "language": "javaScript",
-        "jsCode": "const attempt = Number($input.first().json.attempt || 1);\nreturn [{ json: { attempt, can_retry: attempt < 4 } }];"
+        "jsCode": "// The attempt number lives on the loop item; an error output item may or may not carry it.\n// If neither resolves, treat it as the last attempt so a terminal 502 is always reached.\nlet attempt = Number($input.first().json.attempt);\nif (!Number.isFinite(attempt) || attempt < 1) {\n  try {\n    attempt = Number($('Attempt Loop').item.json.attempt);\n  } catch (e) {\n    attempt = NaN;\n  }\n}\nif (!Number.isFinite(attempt) || attempt < 1) attempt = 4;\nreturn [{ json: { attempt, can_retry: attempt < 4 } }];"
       },
       "id": "11111111-1111-4111-8111-111111111125",
       "name": "Retry Gate",
@@ -429,7 +429,7 @@
           "mode": "name",
           "value": "={{ ($env.LEADFLOW_SLACK_NOTIFY_CHANNEL || 'leads').replace(/^#/, '') }}"
         },
-        "text": "={{ $json.slack_text }}",
+        "text": "={{ $('Build Success Audit').first().json.slack_text }}",
         "otherOptions": {}
       },
       "id": "11111111-1111-4111-8111-111111111120",
@@ -627,7 +627,13 @@
     },
     "Attempt Loop": {
       "main": [
-        [],
+        [
+          {
+            "node": "Respond 502",
+            "type": "main",
+            "index": 0
+          }
+        ],
         [
           {
             "node": "OpenAI Classify",
@@ -818,6 +824,17 @@
       "main": [
         [
           {
+            "node": "Respond 201",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 201": {
+      "main": [
+        [
+          {
             "node": "Notify Success",
             "type": "main",
             "index": 0
@@ -830,17 +847,6 @@
         [
           {
             "node": "Audit Success",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Audit Success": {
-      "main": [
-        [
-          {
-            "node": "Respond 201",
             "type": "main",
             "index": 0
           }

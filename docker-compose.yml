@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-n8n}
@@ -15,7 +15,7 @@ services:
       retries: 5
 
   n8n:
-    image: n8nio/n8n:${N8N_VERSION:?pin a version in .env, e.g. 2.49.7}
+    image: n8nio/n8n:${N8N_VERSION:?pin a version in .env}
     restart: unless-stopped
     ports:
       - "5678:5678"
@@ -42,6 +42,8 @@ services:
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
       LEADFLOW_ICP_FIT_THRESHOLD: ${LEADFLOW_ICP_FIT_THRESHOLD:-0.6}
       LEADFLOW_OPENAI_MODEL: ${LEADFLOW_OPENAI_MODEL:-}
+      LEADFLOW_LLM_BASE_URL: ${LEADFLOW_LLM_BASE_URL:-https://api.openai.com/v1}
+      LEADFLOW_LLM_SCHEMA_MODE: ${LEADFLOW_LLM_SCHEMA_MODE:-json_schema}
       LEADFLOW_AUDIT_SHEET_ID: ${LEADFLOW_AUDIT_SHEET_ID:-}
       LEADFLOW_SLACK_ALERT_CHANNEL: "${LEADFLOW_SLACK_ALERT_CHANNEL:-#ops-alerts}"
       LEADFLOW_SLACK_NOTIFY_CHANNEL: "${LEADFLOW_SLACK_NOTIFY_CHANNEL:-#leads}"

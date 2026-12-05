@@ -11,8 +11,8 @@ Idempotent upsert through the n8n Public API:
 - binds 02-error-handler as the error workflow of 01-lead-intake
 
 Directories are scanned in the order given by -WorkflowDirs; a later directory
-overrides a workflow with the same name, which is how local-only variants
-(e.g. local/workflows) can replace a workflow without touching the repo copy.
+overrides a workflow with the same name, so an ad-hoc copy can replace a workflow
+without touching the repo copy.
 
 Use -DryRun to inspect the credential mapping and target files without writing.
 #>

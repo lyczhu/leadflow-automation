@@ -10,10 +10,14 @@ Covers the scriptable assertions:
   4  payload_hash recomputation matches the audit row
   5  docker compose config exits 0
   7  no unmasked email/phone in audit model_output (best effort, needs execution data)
+  8  no credential-shaped strings in the tracked tree (git grep)
   9  normalisation equivalence (case + legal suffix)
+  3  retry exhaustion: 4 attempts, 1 alert, 1 failed audit row, caller gets 502
+  6  fallback branch: unusable classifier output -> fallback=true, no deal, still 201
 
-Assertions 3, 6, 8 and 10 are documented in reference/setup.md §6: 3 and 6 need a
-manual credential swap / pinned data, 8 is a git grep, 10 needs a 50-run sample
+Assertions 3 and 6 inject a fault by pointing LEADFLOW_LLM_BASE_URL at a dead
+endpoint / a local mock and restarting n8n; they are therefore opt-in via
+-IncludeFaultChecks and always restore .env afterwards. 10 needs a 50-run sample
 (use -LatencySampleCount 50 once the pipeline is stable).
 
 Requires HUBSPOT_TOKEN in the local .env and a running n8n instance.
@@ -32,6 +36,11 @@ param(
     [string]$WebhookUrl = 'http://localhost:5678/webhook/leadflow-intake',
     [string]$N8nBaseUrl = 'http://localhost:5678/api/v1',
     [int]$LatencySampleCount = 0,
+    [switch]$IncludeFaultChecks,
+    [string[]]$ComposeFiles = @('docker-compose.yml'),
+    [string]$HealthUrl = 'http://localhost:5678/healthz',
+    [string]$WrongKeyBaseUrl = 'http://127.0.0.1:9/v1',
+    [string]$MockBaseUrl = 'http://host.docker.internal:5999/v1',
     [switch]$Cleanup,
     [switch]$Force
 )
@@ -226,6 +235,163 @@ function Get-NodeOutput($Execution, [string]$NodeName) {
     catch { return $null }
 }
 
+# --- fault-injection helpers (assertions 3 and 6) ------------------------------
+# Both work by temporarily repointing LEADFLOW_LLM_BASE_URL, so the original value
+# is restored in a finally block no matter how the check ends.
+function Get-DotEnvValue([string]$Key) {
+    $line = @(Get-Content (Join-Path $Root '.env')) | Where-Object { $_ -match "^\s*$([regex]::Escape($Key))\s*=" } | Select-Object -First 1
+    if (-not $line) { return '' }
+    return $line.Split('=', 2)[1].Trim()
+}
+
+function Set-DotEnvValue([string]$Key, [string]$Value) {
+    $path = Join-Path $Root '.env'
+    $lines = @(Get-Content $path)
+    $replaced = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^\s*$([regex]::Escape($Key))\s*=") { $lines[$i] = "$Key=$Value"; $replaced = $true }
+    }
+    if (-not $replaced) { $lines += "$Key=$Value" }
+    Set-Content -Path $path -Value $lines -Encoding utf8
+}
+
+function Wait-N8nHealth([int]$TimeoutSec = 120) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $r = Invoke-WebRequest -Uri $HealthUrl -SkipHttpErrorCheck -TimeoutSec 10
+            if ([int]$r.StatusCode -eq 200) { return $true }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 800
+    }
+    return $false
+}
+
+function Restart-N8n {
+    $composeArgs = @('compose', '--project-directory', $Root)
+    foreach ($file in $ComposeFiles) { $composeArgs += @('-f', $file) }
+    $composeArgs += @('up', '-d', 'n8n')
+    & docker @composeArgs *> $null
+    if ($LASTEXITCODE -ne 0) { throw "docker compose up -d n8n failed (exit $LASTEXITCODE)" }
+    if (-not (Wait-N8nHealth)) { throw "n8n did not become healthy at $HealthUrl within 120s" }
+    # /healthz answers before the API routes and the webhook listeners are up, and a
+    # submission in that window 404s; wait for the workflow to be active, then settle.
+    if ($n8nApiKey) {
+        if (-not (Wait-N8nReady)) { throw 'n8n API or the main workflow was not ready after the restart' }
+    }
+    Start-Sleep -Seconds 10
+}
+
+function Wait-N8nReady([int]$TimeoutSec = 180) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $resp = Invoke-RestMethod -Method GET -Uri "$N8nBaseUrl/workflows?limit=250" -Headers @{ 'X-N8N-API-KEY' = $n8nApiKey } -TimeoutSec 10
+            $main = @($resp.data) | Where-Object { $_.name -eq '01-lead-intake' } | Select-Object -First 1
+            if ($main -and $main.active) { return $true }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 800
+    }
+    return $false
+}
+
+function Get-WorkflowId([string]$Name) {
+    $resp = Invoke-RestMethod -Method GET -Uri "$N8nBaseUrl/workflows?limit=250" -Headers @{ 'X-N8N-API-KEY' = $n8nApiKey } -TimeoutSec 60
+    $wf = @($resp.data) | Where-Object { $_.name -eq $Name } | Select-Object -First 1
+    if (-not $wf) { throw "workflow '$Name' not found in n8n" }
+    return [string]$wf.id
+}
+
+function Get-MaxExecutionId([string]$WorkflowId) {
+    # Deliberately not using Get-RecentExecutions: a silent failure here would return 0
+    # and make Wait-Execution match a stale execution from an earlier assertion.
+    $resp = Invoke-RestMethod -Method GET -Uri "$N8nBaseUrl/executions?limit=50" -Headers @{ 'X-N8N-API-KEY' = $n8nApiKey } -TimeoutSec 60
+    $max = 0
+    foreach ($e in @($resp.data)) {
+        if ($e.workflowId -eq $WorkflowId -and [int]$e.id -gt $max) { $max = [int]$e.id }
+    }
+    return $max
+}
+
+function Wait-Execution([string]$WorkflowId, [int]$AboveId, [int]$TimeoutSec = 120) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $hit = @(Get-RecentExecutions 20) |
+            Where-Object { $_.workflowId -eq $WorkflowId -and [int]$_.id -gt $AboveId } |
+            Select-Object -First 1
+        if ($hit) { return $hit }
+        Start-Sleep -Milliseconds 800
+    }
+    return $null
+}
+
+# n8n only lists an execution once it stopped, hence the polling helpers above.
+function Get-RunArray($Execution, [string]$NodeName) {
+    $prop = $Execution.data.resultData.runData.PSObject.Properties[$NodeName]
+    if (-not $prop) { return @() }
+    return @($prop.Value)
+}
+
+function Get-FirstOutput($Execution, [string]$NodeName) {
+    $runs = Get-RunArray $Execution $NodeName
+    if ($runs.Count -eq 0) { return $null }
+    $items = @($runs[0].data.main[0])
+    if ($items.Count -eq 0 -or -not $items[0].json) { return $null }
+    return $items[0].json
+}
+
+# Minimal HTTP server so assertion 6 can return a 200 that is not a usable
+# classification. TcpListener keeps it dependency-free (no node, no modules) and
+# binds 0.0.0.0 so the n8n container can reach it through host.docker.internal.
+function Start-MockLlm([int]$Port, [string]$Content) {
+    $mockBody = (@{
+        id      = 'mock-1'
+        object  = 'chat.completion'
+        choices = @(@{ index = 0; message = @{ role = 'assistant'; content = $Content }; finish_reason = 'stop' })
+        usage   = @{ prompt_tokens = 10; completion_tokens = 8; total_tokens = 18 }
+    } | ConvertTo-Json -Depth 8 -Compress)
+    return Start-ThreadJob -ArgumentList $Port, $mockBody -ScriptBlock {
+        param($port, $body)
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, $port)
+        $listener.Start()
+        $deadline = (Get-Date).AddMinutes(10)
+        while ((Get-Date) -lt $deadline) {
+            if (-not $listener.Pending()) { Start-Sleep -Milliseconds 50; continue }
+            try {
+                $client = $listener.AcceptTcpClient()
+                $stream = $client.GetStream()
+                $buffer = New-Object byte[] 8192
+                $sb = [System.Text.StringBuilder]::new()
+                while ($true) {
+                    $n = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($n -le 0) { break }
+                    [void]$sb.Append([System.Text.Encoding]::ASCII.GetString($buffer, 0, $n))
+                    $text = $sb.ToString()
+                    $idx = $text.IndexOf("`r`n`r`n")
+                    if ($idx -ge 0) {
+                        $len = [regex]::Match($text.Substring(0, $idx), '(?im)^Content-Length:\s*(\d+)').Groups[1].Value
+                        $bodyLen = 0
+                        if ($len) { $bodyLen = [int]$len }
+                        if ($text.Length -ge ($idx + 4 + $bodyLen)) { break }
+                    }
+                }
+                $payload = [System.Text.Encoding]::UTF8.GetBytes($body)
+                $head = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($payload.Length)`r`nConnection: close`r`n`r`n"
+                $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
+                $stream.Write($headBytes, 0, $headBytes.Length)
+                $stream.Write($payload, 0, $payload.Length)
+                $stream.Flush()
+                $stream.Close()
+                $client.Close()
+            }
+            catch { }
+        }
+        $listener.Stop()
+    }
+}
+
 # --- cleanup mode (maintenance, exits before any assertion runs) ---------------
 if ($Cleanup) {
     Write-Host 'Cleanup mode: scanning HubSpot for pipeline deals and sentinel contacts'
@@ -372,6 +538,18 @@ Add-Result '7. masking' ($leaks.Count -eq 0) "rows_with_pii=$($leaks.Count)"
 & docker compose --project-directory $Root config *> $null
 Add-Result '5. compose config' ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE"
 
+# --- assertion 8 --------------------------------------------------------------
+# git grep exits 1 when there is no match, which is the passing case here.
+$secretPattern = '(sk-[A-Za-z0-9]{10,}|pat-[A-Za-z0-9-]{10,}|xox[bap]-)'
+$grepMatches = @(& git -C $Root grep -I -n -E $secretPattern 2>&1)
+$grepExit = $LASTEXITCODE
+if ($grepExit -eq 1) { $grepMatches = @() }
+$grepDetail = "matches=$($grepMatches.Count)"
+if ($grepExit -eq 1) { $grepDetail = 'no credential-shaped strings in tracked files' }
+elseif ($grepMatches.Count -gt 0) { $grepDetail = "matches=$($grepMatches.Count): $($grepMatches[0])" }
+else { $grepDetail = "git grep failed (exit $grepExit)" }
+Add-Result '8. no credentials committed' ($grepExit -eq 1) $grepDetail
+
 # --- assertion 10 (optional latency sample) -----------------------------------
 if ($LatencySampleCount -gt 0) {
     Write-Host "Sending $LatencySampleCount latency samples..."
@@ -396,9 +574,116 @@ if ($LatencySampleCount -gt 0) {
     }
 }
 
+# --- assertions 3 + 6 (fault injection, opt-in) --------------------------------
+# Both repoint LEADFLOW_LLM_BASE_URL and restart n8n, so .env is restored and the
+# container restarted in a finally block whatever happens below.
+if ($IncludeFaultChecks) {
+    if (-not $n8nApiKey) { throw 'N8N_API_KEY is required for -IncludeFaultChecks (execution data is the evidence).' }
+    $mainWorkflowId = Get-WorkflowId '01-lead-intake'
+    $errorWorkflowId = Get-WorkflowId '02-error-handler'
+    $originalBaseUrl = Get-DotEnvValue 'LEADFLOW_LLM_BASE_URL'
+    $mockJob = $null
+    try {
+        # ---- 3: retry exhaustion -------------------------------------------
+        Write-Host "Fault check 3: classifier -> $WrongKeyBaseUrl (unreachable)"
+        Set-DotEnvValue 'LEADFLOW_LLM_BASE_URL' $WrongKeyBaseUrl
+        Restart-N8n
+        $mainAbove = Get-MaxExecutionId $mainWorkflowId
+        $errorAbove = Get-MaxExecutionId $errorWorkflowId
+        $retryEmail = "acceptance-a3-$stamp@example.com"
+        $retryPayload = [ordered]@{
+            form_id = "$sentinelForm-a3"
+            name    = 'Acceptance Retry'
+            email   = $retryEmail
+            company = 'Acme Inc.'
+            message = 'We want to book a demo of your lead automation platform for our 20-person sales team; budget is approved and we need it this month.'
+        }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $retryResp = Invoke-WebhookRequest $retryPayload
+        $sw.Stop()
+        $elapsedMs = [int]$sw.Elapsed.TotalMilliseconds
+        $retryReason = ''
+        try { $retryReason = ($retryResp.Body | ConvertFrom-Json).reason } catch { }
+
+        $mainExec = Wait-Execution $mainWorkflowId $mainAbove 180
+        $classifyRuns = 0; $backoffRuns = 0; $waitAttempts = @(); $respond502Runs = 0; $lastNode = ''
+        if ($mainExec) {
+            $classifyRuns = (Get-RunArray $mainExec 'OpenAI Classify').Count
+            $backoff = Get-RunArray $mainExec 'Backoff Wait'
+            $backoffRuns = $backoff.Count
+            $waitAttempts = @($backoff | ForEach-Object { $_.data.main[0][0].json.attempt })
+            $respond502Runs = (Get-RunArray $mainExec 'Respond 502').Count
+            $lastNode = [string]$mainExec.data.resultData.lastNodeExecuted
+        }
+
+        $errorExec = Wait-Execution $errorWorkflowId $errorAbove 120
+        $alertRuns = 0; $failedRowRuns = 0; $slackText = ''
+        if ($errorExec) {
+            $alertRuns = (Get-RunArray $errorExec 'Alert Slack').Count
+            $failedRowRuns = (Get-RunArray $errorExec 'Audit Failed').Count
+            $slackJson = Get-FirstOutput $errorExec 'Alert Slack'
+            if ($slackJson -and $slackJson.message) { $slackText = [string]$slackJson.message.text }
+        }
+
+        $crmClean = @((Search-Hubspot 'contacts' 'email' $retryEmail).results).Count -eq 0
+        $exhaustedOk = $retryResp.Status -eq 502 -and $retryReason -eq 'llm_retries_exhausted' `
+            -and $classifyRuns -eq 4 -and $backoffRuns -eq 3 -and ($waitAttempts -join ',') -eq '1,2,3' `
+            -and $respond502Runs -eq 1 -and $lastNode -eq 'Fail LLM' -and $elapsedMs -ge 38000
+        $alertOk = $alertRuns -eq 1 -and $failedRowRuns -eq 1 `
+            -and $slackText -match 'llm_retries_exhausted' -and $slackText -notmatch [regex]::Escape($retryEmail)
+        Add-Result '3. retry exhaustion' ($exhaustedOk -and $alertOk -and $crmClean) `
+            ("http=$($retryResp.Status) reason=$retryReason t=$($elapsedMs)ms classify=$classifyRuns backoff=$($waitAttempts -join '/') " +
+             "last=$lastNode alerts=$alertRuns failedRows=$failedRowRuns masked=$($slackText -notmatch [regex]::Escape($retryEmail)) crmClean=$crmClean")
+
+        # ---- 6: fallback on unusable classifier output ----------------------
+        $mockPort = 80
+        try { $mockPort = ([uri]$MockBaseUrl).Port; if ($mockPort -le 0) { $mockPort = 80 } } catch { }
+        Write-Host "Fault check 6: classifier -> mock on port $mockPort returning an unusable 200"
+        $mockJob = Start-MockLlm -Port $mockPort -Content '{"intent":"High","score":0.9}'
+        Start-Sleep -Milliseconds 700
+        Set-DotEnvValue 'LEADFLOW_LLM_BASE_URL' $MockBaseUrl
+        Restart-N8n
+        $mockAbove = Get-MaxExecutionId $mainWorkflowId
+        $fallbackPayload = [ordered]@{
+            form_id = "$sentinelForm-a6"
+            name    = 'Acceptance Fallback'
+            email   = "acceptance-a6-$stamp@example.com"
+            company = 'Acme Inc.'
+            message = 'We want to book a demo of your lead automation platform for our 20-person sales team; budget is approved and we need it this month.'
+        }
+        $fallbackResp = Invoke-WebhookRequest $fallbackPayload
+        $fallbackDeal = ''
+        try { $fallbackDeal = [string]($fallbackResp.Body | ConvertFrom-Json).deal_id } catch { }
+        $fallbackExec = Wait-Execution $mainWorkflowId $mockAbove 180
+        $fallbackClassify = 0; $parsed = $null; $fallbackAudit = $null; $dealWrites = 0
+        if ($fallbackExec) {
+            $fallbackClassify = (Get-RunArray $fallbackExec 'OpenAI Classify').Count
+            $parsed = Get-FirstOutput $fallbackExec 'Parse & Validate LLM'
+            $fallbackAudit = Get-FirstOutput $fallbackExec 'Build Success Audit'
+            $dealWrites = (Get-RunArray $fallbackExec 'Upsert Deal').Count
+        }
+        $fallbackOk = $fallbackResp.Status -eq 201 -and $fallbackDeal -eq 'skipped' -and $fallbackClassify -eq 1 `
+            -and $parsed -and $parsed.fallback -eq $true -and $parsed.intent -eq 'other' -and [double]$parsed.icp_fit -eq 0 `
+            -and $parsed.create_deal -eq $false -and $fallbackAudit -and $fallbackAudit.outcome -eq 'success' `
+            -and $fallbackAudit.fallback -eq $true -and $dealWrites -eq 0
+        Add-Result '6. fallback branch' $fallbackOk `
+            ("http=$($fallbackResp.Status) deal=$fallbackDeal classify=$fallbackClassify fallback=$($parsed.fallback) " +
+             "intent=$($parsed.intent) icp=$($parsed.icp_fit) outcome=$($fallbackAudit.outcome) dealWrites=$dealWrites")
+    }
+    finally {
+        if ($mockJob) { Stop-Job $mockJob -ErrorAction SilentlyContinue; Remove-Job $mockJob -Force -ErrorAction SilentlyContinue }
+        if ($originalBaseUrl) { Set-DotEnvValue 'LEADFLOW_LLM_BASE_URL' $originalBaseUrl }
+        Write-Host 'Restoring .env and restarting n8n after the fault checks...'
+        Restart-N8n
+    }
+}
+
 # --- summary ------------------------------------------------------------------
 Write-Host ''
 $failed = @($results | Where-Object { -not $_.Pass })
 Write-Host ("Summary: {0} passed, {1} failed (of {2})" -f ($results.Count - $failed.Count), $failed.Count, $results.Count)
-Write-Host 'Manual checks still required: 3 (wrong key -> 4 attempts + 1 alert + 1 failed row), 6 (pinned fallback), 8 (git grep).'
+if (-not $IncludeFaultChecks) {
+    Write-Host 'Skipped: 3 (retry exhaustion) and 6 (fallback). Both are automated behind -IncludeFaultChecks; the method is documented in reference/setup.md §6.'
+}
+Write-Host 'Audit rows in the sheet still need clearing by hand (the script holds no Sheets credentials).'
 if ($failed.Count -gt 0) { exit 1 }
